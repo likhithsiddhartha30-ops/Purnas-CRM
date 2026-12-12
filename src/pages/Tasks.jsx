@@ -1,86 +1,93 @@
-import { useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { Plus, Trash2, Pencil, CheckSquare, AlertTriangle, Sun, CalendarClock, CheckCheck } from 'lucide-react'
-import { useStore, useUi, fmtDate, fmtTime, sameDay } from '../store/store'
-import { Page, Check, Tabs, UserAvatar, Empty } from '../components/ui'
+import { Plus, CheckSquare, Flame } from 'lucide-react'
+import { useStore, useUi, useCrm, useReadOnly } from '../store/store'
+import { day, fmtDate, dueInfo, uid, FOLLOWUP_DAYS } from '../store/model'
+import { Page, PageHead, Tabs, Check, Due, Person, Empty } from '../components/ui'
+
+const FILTERS = {
+  open: (t) => !t.done,
+  today: (t) => !t.done && t.due && t.due <= day(),
+  high: (t) => !t.done && t.priority === 'High',
+  done: (t) => t.done,
+  all: () => true,
+}
 
 export default function Tasks() {
-  const { state, update, remove } = useStore()
-  const { openModal, toast } = useUi()
-  const [tab, setTab] = useState('open')
-  const [who, setWho] = useState('')
+  const { db, mutate } = useStore()
+  const { openModal } = useUi()
+  const { contactName, contactOptions } = useCrm()
+  const readOnly = useReadOnly('tasks')
+  const [filter, setFilter] = useState('open')
 
-  const groups = useMemo(() => {
-    let t = state.tasks.filter((x) => (!who || x.assigneeId === who))
-    if (tab === 'open') t = t.filter((x) => !x.done)
-    if (tab === 'done') t = t.filter((x) => x.done)
-    t = [...t].sort((a, b) => new Date(a.due) - new Date(b.due))
-    if (tab === 'done') return [{ key: 'done', label: 'Completed', icon: CheckCheck, items: t }]
-    const now = new Date()
-    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-    return [
-      { key: 'overdue', label: 'Overdue', icon: AlertTriangle, items: t.filter((x) => !x.done && new Date(x.due) < startToday) },
-      { key: 'today', label: 'Today', icon: Sun, items: t.filter((x) => sameDay(x.due, now)) },
-      { key: 'upcoming', label: 'Upcoming', icon: CalendarClock, items: t.filter((x) => new Date(x.due) >= new Date(startToday.getTime() + 864e5)) },
-      ...(tab === 'all' ? [{ key: 'past-done', label: 'Completed earlier', icon: CheckCheck, items: t.filter((x) => x.done && new Date(x.due) < startToday) }] : []),
-    ]
-  }, [state.tasks, tab, who])
+  const taskForm = (existing, preset) => openModal({
+    title: existing ? 'Edit task' : 'New task', readOnly, key: existing?.id || 'new-task' + (preset?.contactId || ''),
+    values: existing || preset || {},
+    fields: [
+      { name: 'title', label: 'Task', required: true, full: true },
+      { name: 'contactId', label: 'Related lead', type: 'select', options: [['', 'None'], ...contactOptions()], full: true },
+      { name: 'due', label: 'Due date', type: 'date', default: day() },
+      { name: 'priority', label: 'Priority', type: 'select', options: [['Normal', 'Normal'], ['High', 'High']], default: 'Normal' },
+    ],
+    onSave: (data) => {
+      if (existing) mutate((d) => { Object.assign(d.tasks.find((t) => t.id === existing.id), data) })
+      else mutate((d) => { d.tasks.push({ id: uid(), done: false, ...data }) }, `New task: ${data.title}`)
+    },
+    onDelete: existing && (() => mutate((d) => { d.tasks = d.tasks.filter((t) => t.id !== existing.id) })),
+  })
+  const toggle = (t, v) => mutate((d) => { d.tasks.find((x) => x.id === t.id).done = v }, v ? `Completed: ${t.title}` : null)
 
-  const openCount = state.tasks.filter((t) => !t.done).length
-  const doneCount = state.tasks.filter((t) => t.done).length
-  const pct = state.tasks.length ? (doneCount / state.tasks.length) * 100 : 0
+  const list = db.tasks.filter(FILTERS[filter]).sort((a, b) => a.done - b.done || (a.due || '9').localeCompare(b.due || '9'))
+  // Leads in the first three lead stages with no open task and no upcoming call are slipping through the cracks.
+  const working = db.statuses.slice(0, 3)
+  const stale = db.contacts.filter((c) => working.includes(c.status)
+    && !db.tasks.some((t) => !t.done && t.contactId === c.id)
+    && !db.calls.some((k) => k.status === 'Scheduled' && k.date >= day() && k.contactId === c.id))
 
   return (
     <Page>
-      <div className="page-head">
-        <div><div className="h1">Tasks</div><p>{openCount} open · {doneCount} completed</p></div>
-        <div className="row">
-          <select className="select" style={{ width: 170 }} value={who} onChange={(e) => setWho(e.target.value)}>
-            <option value="">Everyone</option>
-            {state.users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
-          </select>
-          <Tabs value={tab} onChange={setTab} tabs={[{ value: 'open', label: 'Open' }, { value: 'done', label: 'Done' }, { value: 'all', label: 'All' }]} />
-          <button className="btn primary" onClick={() => openModal('task')}><Plus size={15} /> New Task</button>
+      <PageHead eyebrow={`Tasks & Follow-ups · ${db.tasks.filter((t) => !t.done).length} open`} title="Small steps," glow="done well">
+        {!readOnly && <button className="btn primary" onClick={() => taskForm()}><Plus size={15} /> New task</button>}
+      </PageHead>
+
+      <div style={{ marginBottom: 16 }}>
+        <Tabs value={filter} onChange={setFilter} tabs={[{ value: 'open', label: 'Open' }, { value: 'today', label: 'Due now' }, { value: 'high', label: 'High priority' }, { value: 'done', label: 'Completed' }, { value: 'all', label: 'All' }]} />
+      </div>
+
+      <div className="grid-2col">
+        <div className="card" style={{ padding: 6 }}>
+          <AnimatePresence initial={false} mode="popLayout">
+            {list.map((t) => (
+              <motion.div key={t.id} layout initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: 40 }} transition={{ duration: 0.25 }}
+                className={'task-row' + (t.done ? ' done' : '')}>
+                <Check on={t.done} disabled={readOnly} onChange={(v) => toggle(t, v)} />
+                <div className="grow" style={{ cursor: 'pointer', minWidth: 0 }} onClick={() => taskForm(t)}>
+                  <div className="t-title">{t.title}</div>
+                  <div className="small dim">{contactName(t.contactId)}</div>
+                </div>
+                {t.priority === 'High' && <span className="tag red row" style={{ gap: 4 }}><Flame size={11} />High</span>}
+                <Due info={t.done ? { cls: 'later', text: dueInfo(t.due).text } : dueInfo(t.due)} />
+              </motion.div>
+            ))}
+          </AnimatePresence>
+          {!list.length && <Empty icon={CheckSquare} title="All clear" sub="No tasks in this view." />}
         </div>
-      </div>
 
-      <div className="card pad" style={{ marginBottom: 18, padding: 16 }}>
-        <div className="row between small" style={{ marginBottom: 8 }}><b>Completion</b><span className="orange" style={{ fontWeight: 700 }}>{pct.toFixed(0)}%</span></div>
-        <div className="progress" style={{ height: 8 }}><motion.div initial={{ width: 0 }} animate={{ width: pct + '%' }} transition={{ duration: 1, ease: [0.22, 1, 0.36, 1] }} /></div>
-      </div>
-
-      <div className="col" style={{ gap: 18 }}>
-        {groups.filter((g) => g.items.length).map((g, gi) => (
-          <motion.div key={g.key} className="card" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0, transition: { delay: gi * 0.08 } }}>
-            <div className="card-head">
-              <div className="row"><g.icon size={16} color={g.key === 'overdue' ? 'var(--red)' : 'var(--orange)'} /><div className="h3">{g.label}</div><span className="tag">{g.items.length}</span></div>
-            </div>
-            <div style={{ padding: 6 }}>
-              <AnimatePresence initial={false}>
-                {g.items.map((t) => {
-                  const lead = state.leads.find((l) => l.id === t.leadId)
-                  return (
-                    <motion.div key={t.id} layout initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0, x: 40 }} transition={{ duration: 0.3 }} style={{ overflow: 'hidden' }}>
-                      <div className="palette-item" style={{ cursor: 'default', opacity: t.done ? 0.5 : 1 }}>
-                        <Check on={t.done} onChange={(v) => { update('tasks', t.id, { done: v }); v && toast('Task completed ✓') }} />
-                        <div className="grow">
-                          <div style={{ color: 'var(--text)', fontWeight: 500, textDecoration: t.done ? 'line-through' : 'none' }}>{t.text}</div>
-                          {lead && <Link to={`/leads/${lead.id}`} className="small dim">{lead.name}</Link>}
-                        </div>
-                        <span className={'tag' + (g.key === 'overdue' ? ' orange' : '')}>{fmtDate(t.due)} · {fmtTime(t.due)}</span>
-                        <UserAvatar id={t.assigneeId} size={24} />
-                        <button className="btn ghost sm icon" onClick={() => openModal('task', { task: t })}><Pencil size={13} /></button>
-                        <button className="btn ghost sm icon" onClick={() => { remove('tasks', t.id); toast('Task deleted') }}><Trash2 size={13} /></button>
-                      </div>
-                    </motion.div>
-                  )
-                })}
-              </AnimatePresence>
-            </div>
-          </motion.div>
-        ))}
-        {groups.every((g) => !g.items.length) && <Empty icon={CheckSquare} title="All clear!" sub="No tasks here." />}
+        <div className="card" style={{ alignSelf: 'start' }}>
+          <div className="card-head"><div className="h2">Needs a follow-up</div><span className="tag orange">{stale.length}</span></div>
+          <p className="small muted" style={{ padding: '12px 20px 0' }}>Leads in your first three lead stages with no open task and no call booked.</p>
+          <div className="list">
+            <AnimatePresence initial={false}>
+              {stale.map((c) => (
+                <motion.div key={c.id} layout className="list-item" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }}>
+                  <div className="grow"><Person name={c.name} meta={`${c.source} · added ${fmtDate(c.created)}`} /></div>
+                  {!readOnly && <button className="btn sm" onClick={() => taskForm(null, { title: `Follow up with ${c.name.split(' ')[0]}`, contactId: c.id, due: day(FOLLOWUP_DAYS) })}><Plus size={12} /> Follow-up</button>}
+                </motion.div>
+              ))}
+            </AnimatePresence>
+            {!stale.length && <Empty title="Every active lead has a next step." />}
+          </div>
+        </div>
       </div>
     </Page>
   )
